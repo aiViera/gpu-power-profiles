@@ -111,7 +111,7 @@ finds no GPU and falls back to Mesa. This happens with or without
   modules stay loaded while `/dev/nvidiactl` is open.
 - *Balanced / performance:* such apps open the NVIDIA when they start. On the next
   switch to power saver they are restarted automatically (this is what the
-  "restarting … to release the NVIDIA" lines in `journalctl -t gpu-mode` are).
+  "closing … to release the NVIDIA" lines in `journalctl -t gpu-mode` are).
 - A session-wide `__NV_PRIME_RENDER_OFFLOAD=1` (left by an older setup or a manual
   `environment.d` file) makes *every* app load the NVIDIA driver. `install.sh` warns
   about it, and apps restarted by `gpu-mode` never inherit these variables.
