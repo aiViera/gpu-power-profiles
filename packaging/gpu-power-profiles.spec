@@ -13,6 +13,8 @@ Requires:       tuned-ppd
 Requires:       psmisc
 Requires:       util-linux
 Requires:       libnotify
+Requires:       /usr/bin/gtk-launch
+Requires:       /usr/bin/gdbus
 Recommends:     gnome-shell
 
 %description

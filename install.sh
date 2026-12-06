@@ -33,8 +33,10 @@ if [[ ${1:-} == --uninstall ]]; then
     exit 0
 fi
 
-lspci -nn 2>/dev/null | grep -q '\[10de:' || die "no NVIDIA GPU found"
-[[ -e /proc/driver/nvidia/version ]] || die "the NVIDIA driver is not loaded (install akmod-nvidia from RPM Fusion)"
+# The card is not on the bus while it is off (power saver): then gpu-mode knows it.
+[[ -s /var/lib/gpu-power-profiles/gpu ]] || grep -qsx 0x10de /sys/bus/pci/devices/*/vendor \
+    || die "no NVIDIA GPU found"
+modinfo -F version nvidia &>/dev/null || die "the NVIDIA driver is not loaded (install akmod-nvidia from RPM Fusion)"
 if [[ ! -f /etc/tuned/ppd.conf ]]; then
     say "Installing tuned-ppd (power profiles backend)…"
     sudo dnf install -y tuned-ppd

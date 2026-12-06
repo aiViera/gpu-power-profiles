@@ -1,4 +1,5 @@
 # Install:  sudo make install   (then: sudo gpu-mode setup)
+# An existing /etc/gpu-power-profiles.conf is kept.
 # Packages: make install DESTDIR=... PREFIX=/usr
 PREFIX  ?= /usr
 DESTDIR ?=
@@ -16,7 +17,8 @@ install:
 	install -Dm755 src/gpu-run  $(BIN)/gpu-run
 	install -Dm644 data/gpu-power-profiles@.service $(LIB)/systemd/system/gpu-power-profiles@.service
 	install -Dm644 data/90-gpu-power-profiles.conf  $(LIB)/environment.d/90-gpu-power-profiles.conf
-	install -Dm644 -b data/gpu-power-profiles.conf  $(DESTDIR)/etc/gpu-power-profiles.conf
+	[ -e $(DESTDIR)/etc/gpu-power-profiles.conf ] || \
+	    install -Dm644 data/gpu-power-profiles.conf $(DESTDIR)/etc/gpu-power-profiles.conf
 	install -Dm644 -t $(SHR)/gnome-shell/extensions/$(UUID) extension/$(UUID)/*
 
 uninstall:

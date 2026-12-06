@@ -1,6 +1,6 @@
 #!/bin/bash
 # gpu-mode — switch the NVIDIA GPU of a hybrid laptop from the power profiles
-# (GNOME / KDE power menu, powerprofilesctl) without rebooting or touching the BIOS.
+# (GNOME / KDE power menu) without rebooting or touching the BIOS.
 #
 #   power-saver  -> intel   : apps use the integrated GPU; the NVIDIA is removed from
 #                             the PCI bus so the firmware can cut its power rail.
@@ -15,6 +15,7 @@ readonly CONF=/etc/$NAME.conf
 readonly STATE=/var/lib/$NAME          # egl/ vulkan/ links, mode, cached device paths
 readonly UNIT=$NAME                    # $UNIT@<mode>.service does the switching
 readonly NV_VENDOR=0x10de
+readonly NV_SERVICES=(nvidia-powerd.service nvidia-persistenced.service)
 # Variables that force one GPU (prime-run, gpu-run...): never pass them to restarted apps.
 readonly FORCE_VARS=(__NV_PRIME_RENDER_OFFLOAD __GLX_VENDOR_LIBRARY_NAME __VK_LAYER_NV_optimus
                      __EGL_VENDOR_LIBRARY_FILENAMES VK_ICD_FILENAMES DRI_PRIME)
@@ -153,21 +154,43 @@ set_default_gpu() {
 }
 
 # ---------------------------------------------------------------- restarting apps
-# app_of PID : prints "flatpak|desktop APP-ID SCOPE" for apps started from the desktop,
-# or "service UNIT UNIT" for background user services (gnome-software, portals...):
-# those open the NVIDIA by themselves when it appears and nobody can close them.
+# In power saver the apps that hold the NVIDIA are closed, and reopened once it is off.
+
+# has_desktop UID ID : the app has a .desktop file (so gtk-launch can reopen it).
+has_desktop() {
+    local home d
+    home=$(getent passwd "$1" | cut -d: -f6)
+    for d in /usr/share /usr/local/share /var/lib/flatpak/exports/share \
+             "$home/.local/share" "$home/.local/share/flatpak/exports/share"; do
+        [[ -e $d/applications/$2.desktop ]] && return 0
+    done
+    return 1
+}
+
+# app_of UID PID : how to close and reopen the process, as "KIND ID UNIT":
+#   flatpak ID UNIT   a Flatpak app                      (flatpak kill / flatpak run)
+#   desktop ID UNIT   an app started from the desktop    (stop its unit / gtk-launch)
+#   service UNIT UNIT a background user service, e.g.    (stop / start)
+#                     gnome-software or a portal: they open the NVIDIA by themselves
+#                     when it appears and nobody can close them
+#   ondemand UNIT UNIT a D-Bus activated helper          (stop; D-Bus restarts it)
+# Unit names follow https://systemd.io/DESKTOP_ENVIRONMENTS (GNOME, KDE and ours).
 app_of() {
-    local cg scope
-    cg=$(cut -d: -f3- "/proc/$1/cgroup" 2>/dev/null) || return 1
-    scope=${cg##*/}
-    if [[ $cg =~ /user@[0-9]+\.service/app\.slice/[^/]+\.service$ ]]; then
-        echo "service $scope $scope"
-    elif [[ $scope =~ ^app-flatpak-(.+)-[0-9]+\.scope$ ]]; then
-        echo "flatpak ${BASH_REMATCH[1]} $scope"
-    elif [[ $scope =~ ^app-(gnome-|kde-)?(.+)-[0-9a-f]+\.scope$ ]]; then
-        printf 'desktop %b %s\n' "${BASH_REMATCH[2]}" "$scope"   # %b: \x2d -> -
+    local uid=$1 cg unit
+    cg=$(cut -d: -f3- "/proc/$2/cgroup" 2>/dev/null) || return 1
+    [[ $cg == */user@"$uid".service/app.slice/* ]] || return 1
+    unit=${cg##*/}
+    if [[ $unit =~ ^app-flatpak-(.+)-[0-9]+\.scope$ ]]; then
+        echo "flatpak ${BASH_REMATCH[1]} $unit"
+    elif [[ $unit =~ ^app-(gnome-|kde-|gpumode-)?(.+)(-[0-9a-f]+\.scope|@[0-9a-f]+\.service)$ ]]; then
+        printf 'desktop %b %s\n' "${BASH_REMATCH[2]}" "$unit"   # %b: \x2d -> -
+    elif [[ $unit =~ ^dbus-:[0-9.]+-(.+)@[0-9]+\.service$ ]]; then
+        if has_desktop "$uid" "${BASH_REMATCH[1]}"; then echo "desktop ${BASH_REMATCH[1]} $unit"
+        else echo "ondemand $unit $unit"; fi
+    elif [[ $unit == *.service && ! -e /run/user/$uid/systemd/transient/$unit ]]; then
+        echo "service $unit $unit"
     else
-        return 1
+        return 1                                   # unknown: the user closes it
     fi
 }
 
@@ -191,33 +214,33 @@ was_minimized() {
 # release_gpu : close the apps holding the GPU that are safe to restart (they are
 # written to $STATE/relaunch); print the names of the ones the user must close.
 release_gpu() {
-    local pid uid comm app kind id scope min busy=() states=()
+    local pid uid comm app kind id unit min busy=() states=()
     for pid in $(holders); do
         uid=$(stat -c %u "/proc/$pid" 2>/dev/null) || continue
         comm=$(cat "/proc/$pid/comm" 2>/dev/null)
         if [[ $comm == mutter-x11-fram ]]; then     # GNOME helper, restarts by itself
             kill "$pid" 2>/dev/null; continue
         fi
-        if [[ $RESTART_APPS != yes ]] || ((uid < 1000)) || ! app=$(app_of "$pid") \
+        if [[ $RESTART_APPS != yes ]] || ((uid < 1000)) || ! app=$(app_of "$uid" "$pid") \
            || grep -qiE "$NEVER_RESTART" <<<"$comm $app"; then
             busy+=("$comm"); continue
         fi
-        read -r kind id scope <<<"$app"
-        if [[ $kind == service ]]; then           # D-Bus may start it again: stop it again
-            awk -v k="$uid $kind $id" '$1" "$2" "$3 == k {f=1} END {exit !f}' \
-                "$STATE/relaunch" 2>/dev/null || echo "$uid $kind $id 0" >> "$STATE/relaunch"
-            log "stopping $id to release the NVIDIA"
-            as_user "$uid" systemctl --user stop "$id" &>/dev/null
-            continue
+        read -r kind id unit <<<"$app"
+        # Remember it once (with its minimized state); close it every time, since
+        # closing can take a while and D-Bus may start a service again.
+        if [[ $kind != ondemand ]] && ! awk -v k="$uid $kind $id" '$1" "$2" "$3 == k {f=1} END {exit !f}' \
+                "$STATE/relaunch" 2>/dev/null; then
+            min=0
+            if [[ $kind != service ]]; then
+                [[ -v "states[uid]" ]] || states[uid]=$(extension "$uid" GetStates)
+                was_minimized "${states[uid]}" "$id" && min=1
+            fi
+            echo "$uid $kind $id $min" >> "$STATE/relaunch"
+            log "closing $id to release the NVIDIA"
         fi
-        awk -v k="$uid $kind $id" '$1" "$2" "$3 == k {f=1} END {exit !f}' \
-            "$STATE/relaunch" 2>/dev/null && continue
-        [[ -v "states[uid]" ]] || states[uid]=$(extension "$uid" GetStates)
-        min=0; was_minimized "${states[uid]}" "$id" && min=1
-        echo "$uid $kind $id $min" >> "$STATE/relaunch"
-        log "restarting $id to release the NVIDIA"
+        [[ $kind == ondemand ]] && log "stopping $id to release the NVIDIA (D-Bus restarts it when needed)"
         if [[ $kind == flatpak ]]; then as_user "$uid" flatpak kill "$id" &>/dev/null
-        else as_user "$uid" systemctl --user stop "$scope" &>/dev/null; fi
+        else as_user "$uid" systemctl --user stop "$unit" &>/dev/null; fi
     done
     ((${#busy[@]})) && printf '%s\n' "${busy[@]}" | sort -u | paste -sd, | sed 's/,/, /g'
     return 0
@@ -225,20 +248,26 @@ release_gpu() {
 
 # Start again the apps closed by release_gpu (minimized if they were).
 relaunch_apps() {
-    local uid kind id min cmd started=() unset_force=() v
+    local uid kind id min ok started=() env_cmd=(env) v
     [[ -s $STATE/relaunch ]] || return 0
-    for v in "${FORCE_VARS[@]}"; do unset_force+=(-u "$v"); done
+    for v in "${FORCE_VARS[@]}"; do env_cmd+=(-u "$v"); done
     while read -r uid kind id min; do
         if [[ $kind == service ]]; then
-            as_user "$uid" systemctl --user start "$id" &>/dev/null
-            log "restarted $id"; continue
+            if as_user "$uid" systemctl --user start "$id" &>/dev/null; then log "restarted $id"
+            else log "could not restart $id"; fi
+            continue
         fi
         [[ $min == 1 ]] && extension "$uid" MinimizeOnStart "$id" 60 >/dev/null
-        if [[ $kind == flatpak ]]; then cmd=(flatpak run "$id"); else cmd=(gtk-launch "$id"); fi
-        as_user "$uid" systemd-run --user --collect --quiet -p KillMode=process \
-            env "${unset_force[@]}" "${cmd[@]}" &>/dev/null
-        log "relaunched $id"
-        started+=("$id")
+        if [[ $kind == flatpak ]]; then     # flatpak moves the app to its own scope
+            as_user "$uid" systemd-run --user --collect --quiet -p KillMode=process \
+                "${env_cmd[@]}" flatpak run "$id" &>/dev/null
+        else                                # the app stays in this unit: app_of knows it
+            as_user "$uid" systemd-run --user --collect --quiet -p Type=forking \
+                --unit="app-gpumode-$(systemd-escape "$id")@$(od -An -N4 -tx4 /dev/urandom | tr -d ' ').service" \
+                "${env_cmd[@]}" gtk-launch "$id" &>/dev/null
+        fi
+        ok=$?
+        if ((ok == 0)); then log "reopened $id"; started+=("$id"); else log "could not reopen $id"; fi
     done < "$STATE/relaunch"
     : > "$STATE/relaunch"
     echo "${started[*]}"
@@ -246,13 +275,16 @@ relaunch_apps() {
 
 # ---------------------------------------------------------------- modes
 gpu_on() {
+    local s
     systemctl stop "$UNIT@intel.service" 2>/dev/null    # cancel a pending power-off
     if ! gpu_present; then
         echo 1 > /sys/bus/pci/rescan
         sleep 2
         log "NVIDIA on"
     fi
-    systemctl start nvidia-powerd.service 2>/dev/null
+    for s in "${NV_SERVICES[@]}"; do
+        systemctl -q is-enabled "$s" 2>/dev/null && systemctl start "$s"
+    done
     return 0
 }
 
@@ -260,7 +292,7 @@ gpu_on() {
 # from the bus. Removing it lets the PCIe port sleep and the firmware cut its power.
 gpu_off() {
     local busy told="" f
-    systemctl stop nvidia-powerd.service 2>/dev/null
+    systemctl stop "${NV_SERVICES[@]}" 2>/dev/null   # they keep the card open
     while gpu_present; do
         if [[ -z $(holders) ]]; then
             for f in $(gpu_functions | sort -r); do echo 1 > "$f/remove"; done
@@ -346,14 +378,16 @@ setup() {
 
 remove() {
     need_root remove
-    local name base
+    local name base d
     while read -r name; do
         base=$(wrapped "$name")
         [[ -n $base ]] && sed -i -E "s/=$name([[:space:]#]|\$)/=$base\1/" "$PPD"
     done < <(grep -oE '=gpu-[^#[:space:]]+' "$PPD" 2>/dev/null | cut -c2- | sort -u)
     systemctl stop "$UNIT@intel.service" 2>/dev/null
     gpu_present || echo 1 > /sys/bus/pci/rescan
-    rm -rf "$(tuned_dir)"/gpu-*/
+    for d in "$(tuned_dir)"/gpu-*/; do
+        grep -qs "($NAME)" "$d/tuned.conf" && rm -rf "$d"
+    done
     # Sessions still read the link folders until the next login: leave them with every
     # ICD, NVIDIA first, which is what the system does without gpu-power-profiles.
     set_default_gpu nvidia
