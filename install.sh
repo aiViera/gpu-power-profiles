@@ -51,4 +51,12 @@ env_vars=(__EGL_VENDOR_LIBRARY_DIRS=/var/lib/gpu-power-profiles/egl
           VK_DRIVER_FILES=/var/lib/gpu-power-profiles/vulkan)
 systemctl --user set-environment "${env_vars[@]}" 2>/dev/null || true
 dbus-update-activation-environment --systemd "${env_vars[@]}" 2>/dev/null || true
-say "Done. Log out and back in once; then just change the power profile."
+# A global GPU-forcing variable left by another setup (e.g. __NV_PRIME_RENDER_OFFLOAD=1)
+# would make every app load the NVIDIA driver: warn, since the session keeps re-exporting it.
+if leftover=$(systemctl --user show-environment 2>/dev/null \
+        | grep -oE '^(__NV_PRIME_RENDER_OFFLOAD|__GLX_VENDOR_LIBRARY_NAME|__VK_LAYER_NV_optimus|DRI_PRIME)=' \
+        | tr -d = | paste -sd' '); [[ -n $leftover ]]; then
+    say "Warning: your session sets $leftover globally (left by another GPU setup)."
+    say "Remove it from environment.d / your profile and reboot, or every app will load the NVIDIA driver."
+fi
+say "Done. Reboot (or log out and back in) once; then just change the power profile."

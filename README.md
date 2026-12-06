@@ -36,7 +36,8 @@ cd gpu-power-profiles
 ./install.sh
 ```
 
-Log out and back in once. Then just change the power profile.
+Reboot once (logging out also works, but the systemd user manager can outlive the
+logout and keep the old environment). Then just change the power profile.
 
 Uninstall with `./install.sh --uninstall`.
 
@@ -83,6 +84,37 @@ of apps that are never closed).
 - `journalctl -t gpu-mode` shows every switch and which apps were restarted.
 - If suspend fails with the NVIDIA driver on Fedora, check SELinux denials for
   `nvidia-sleep.sh` (`sudo ausearch -m avc -ts recent`).
+
+## Appendix: Flatpak apps and the NVIDIA libraries
+
+Measured on a Lenovo 83LK (RTX 4050, driver 620.73.04, Fedora, GNOME) with ZapZap
+(`com.rtosta.zapzap`, Flatpak) in power saver:
+
+| | Value |
+|---|---|
+| NVIDIA | off, removed from the PCI bus, power rail cut (`gpu-mode status`: 0 W) |
+| ZapZap renders on | the integrated GPU (`/dev/dri/renderD128`, Intel) |
+| NVIDIA libraries loaded in ZapZap | yes: `libEGL_nvidia`, `libnvidia-eglcore`, `libnvidia-glsi`… (~39 MB of RAM) |
+| NVIDIA device files open | only `/dev/nvidiactl` (no GPU behind it) |
+| Extra power | none measurable: there is no device to wake |
+
+**Why.** Flatpak apps do not see the host's `/var/lib/gpu-power-profiles` folders,
+so the default-GPU setting does not reach them. Inside the sandbox libglvnd reads the
+vendor files of the `org.freedesktop.Platform.GL.nvidia-*` extension, where
+`10_nvidia.json` comes before `50_mesa.json`: it loads the NVIDIA EGL library first,
+finds no GPU and falls back to Mesa. This happens with or without
+`__NV_PRIME_RENDER_OFFLOAD` (tested both ways).
+
+**What it means.**
+- *Power saver:* harmless. The card is gone, so nothing can power it up; the cost is
+  ~39 MB of RAM per Flatpak app with a GPU-accelerated window. The `nvidia` kernel
+  modules stay loaded while `/dev/nvidiactl` is open.
+- *Balanced / performance:* such apps open the NVIDIA when they start. On the next
+  switch to power saver they are restarted automatically (this is what the
+  "restarting … to release the NVIDIA" lines in `journalctl -t gpu-mode` are).
+- A session-wide `__NV_PRIME_RENDER_OFFLOAD=1` (left by an older setup or a manual
+  `environment.d` file) makes *every* app load the NVIDIA driver. `install.sh` warns
+  about it, and apps restarted by `gpu-mode` never inherit these variables.
 
 ## License
 

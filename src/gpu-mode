@@ -15,6 +15,9 @@ readonly CONF=/etc/$NAME.conf
 readonly STATE=/var/lib/$NAME          # egl/ vulkan/ links, mode, cached device paths
 readonly UNIT=$NAME                    # $UNIT@<mode>.service does the switching
 readonly NV_VENDOR=0x10de
+# Variables that force one GPU (prime-run, gpu-run...): never pass them to restarted apps.
+readonly FORCE_VARS=(__NV_PRIME_RENDER_OFFLOAD __GLX_VENDOR_LIBRARY_NAME __VK_LAYER_NV_optimus
+                     __EGL_VENDOR_LIBRARY_FILENAMES VK_ICD_FILENAMES DRI_PRIME)
 
 # ---------------------------------------------------------------- configuration
 RESTART_APPS=yes
@@ -211,12 +214,14 @@ release_gpu() {
 
 # Start again the apps closed by release_gpu (minimized if they were).
 relaunch_apps() {
-    local uid kind id min cmd started=()
+    local uid kind id min cmd started=() unset_force=() v
     [[ -s $STATE/relaunch ]] || return 0
+    for v in "${FORCE_VARS[@]}"; do unset_force+=(-u "$v"); done
     while read -r uid kind id min; do
         [[ $min == 1 ]] && extension "$uid" MinimizeOnStart "$id" 60 >/dev/null
         if [[ $kind == flatpak ]]; then cmd=(flatpak run "$id"); else cmd=(gtk-launch "$id"); fi
-        as_user "$uid" systemd-run --user --collect --quiet -p KillMode=process "${cmd[@]}" &>/dev/null
+        as_user "$uid" systemd-run --user --collect --quiet -p KillMode=process \
+            env "${unset_force[@]}" "${cmd[@]}" &>/dev/null
         log "relaunched $id"
         started+=("$id")
     done < "$STATE/relaunch"
@@ -321,7 +326,7 @@ setup() {
     done
     set_default_gpu "$(cat "$STATE/mode" 2>/dev/null || echo hybrid)"
     restart_tuned
-    echo "Done. Change the power profile to switch the GPU. Log out and back in once."
+    echo "Done. Change the power profile to switch the GPU. Reboot (or log out and back in) once."
 }
 
 remove() {
