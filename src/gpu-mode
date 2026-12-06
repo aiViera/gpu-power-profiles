@@ -153,12 +153,16 @@ set_default_gpu() {
 }
 
 # ---------------------------------------------------------------- restarting apps
-# app_of PID : prints "flatpak|desktop APP-ID SCOPE" for apps started from the desktop.
+# app_of PID : prints "flatpak|desktop APP-ID SCOPE" for apps started from the desktop,
+# or "service UNIT UNIT" for background user services (gnome-software, portals...):
+# those open the NVIDIA by themselves when it appears and nobody can close them.
 app_of() {
     local cg scope
     cg=$(cut -d: -f3- "/proc/$1/cgroup" 2>/dev/null) || return 1
     scope=${cg##*/}
-    if [[ $scope =~ ^app-flatpak-(.+)-[0-9]+\.scope$ ]]; then
+    if [[ $cg =~ /user@[0-9]+\.service/app\.slice/[^/]+\.service$ ]]; then
+        echo "service $scope $scope"
+    elif [[ $scope =~ ^app-flatpak-(.+)-[0-9]+\.scope$ ]]; then
         echo "flatpak ${BASH_REMATCH[1]} $scope"
     elif [[ $scope =~ ^app-(gnome-|kde-)?(.+)-[0-9a-f]+\.scope$ ]]; then
         printf 'desktop %b %s\n' "${BASH_REMATCH[2]}" "$scope"   # %b: \x2d -> -
@@ -199,6 +203,13 @@ release_gpu() {
             busy+=("$comm"); continue
         fi
         read -r kind id scope <<<"$app"
+        if [[ $kind == service ]]; then           # D-Bus may start it again: stop it again
+            awk -v k="$uid $kind $id" '$1" "$2" "$3 == k {f=1} END {exit !f}' \
+                "$STATE/relaunch" 2>/dev/null || echo "$uid $kind $id 0" >> "$STATE/relaunch"
+            log "stopping $id to release the NVIDIA"
+            as_user "$uid" systemctl --user stop "$id" &>/dev/null
+            continue
+        fi
         awk -v k="$uid $kind $id" '$1" "$2" "$3 == k {f=1} END {exit !f}' \
             "$STATE/relaunch" 2>/dev/null && continue
         [[ -v "states[uid]" ]] || states[uid]=$(extension "$uid" GetStates)
@@ -218,6 +229,10 @@ relaunch_apps() {
     [[ -s $STATE/relaunch ]] || return 0
     for v in "${FORCE_VARS[@]}"; do unset_force+=(-u "$v"); done
     while read -r uid kind id min; do
+        if [[ $kind == service ]]; then
+            as_user "$uid" systemctl --user start "$id" &>/dev/null
+            log "restarted $id"; continue
+        fi
         [[ $min == 1 ]] && extension "$uid" MinimizeOnStart "$id" 60 >/dev/null
         if [[ $kind == flatpak ]]; then cmd=(flatpak run "$id"); else cmd=(gtk-launch "$id"); fi
         as_user "$uid" systemd-run --user --collect --quiet -p KillMode=process \
