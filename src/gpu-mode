@@ -282,38 +282,55 @@ apply() {
 readonly PPD=/etc/tuned/ppd.conf
 tuned_dir() { if [[ -d /etc/tuned/profiles ]]; then echo /etc/tuned/profiles; else echo /etc/tuned; fi; }
 
+# wrapped NAME : the tuned profile that our profile NAME (gpu-*) includes.
+wrapped() { sed -n 's/^include=//p' "$(tuned_dir)/$1/tuned.conf" 2>/dev/null; }
+
 mode_for() { case $1 in power-saver) echo intel ;; performance) echo nvidia ;; *) echo hybrid ;; esac; }
+
+# tuned first, then tuned-ppd (it reads ppd.conf and asks tuned for the profile).
+restart_tuned() { systemctl try-restart tuned.service && systemctl try-restart tuned-ppd.service; }
 
 setup() {
     need_root setup
     [[ -f $PPD ]] || die "$PPD not found: install tuned-ppd (sudo dnf install tuned-ppd)"
     gpu_addr >/dev/null || die "no NVIDIA GPU found"
-    local dir section key base
+    local dir line section="" key value base mode edits=() d
     dir=$(tuned_dir)
     while IFS= read -r line; do
         [[ $line =~ ^\[(.+)\]$ ]] && section=${BASH_REMATCH[1]}
         [[ $section =~ ^(profiles|battery)$ && $line =~ ^([a-z-]+)=([^#[:space:]]+) ]] || continue
-        key=${BASH_REMATCH[1]} base=${BASH_REMATCH[2]#gpu-}
+        key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]} base=$value
+        [[ $value == gpu-* ]] && base=$(wrapped "$value")   # already set up: keep what it wraps
+        [[ -n $base && ( -d $dir/$base || -d /usr/lib/tuned/profiles/$base || -d /usr/lib/tuned/$base ) ]] \
+            || die "cannot find the tuned profile behind $key=$value"
+        mode=$(mode_for "$key")
         mkdir -p "$dir/gpu-$base"
         # shellcheck disable=SC2016  # ${i:PROFILE_DIR} and $1 are for tuned, not bash
         printf '[main]\nsummary=%s + %s GPU mode (%s)\ninclude=%s\n\n[script]\nscript=${i:PROFILE_DIR}/gpu.sh\n' \
-            "$base" "$(mode_for "$key")" "$NAME" "$base" > "$dir/gpu-$base/tuned.conf"
+            "$base" "$mode" "$NAME" "$base" > "$dir/gpu-$base/tuned.conf"
         # shellcheck disable=SC2016
         printf '#!/bin/sh\n[ "$1" = start ] && systemctl --no-block start %s@%s.service\nexit 0\n' \
-            "$UNIT" "$(mode_for "$key")" > "$dir/gpu-$base/gpu.sh"
+            "$UNIT" "$mode" > "$dir/gpu-$base/gpu.sh"
         chmod 755 "$dir/gpu-$base/gpu.sh"
+        edits+=("/^\[$section\]/,/^\[/ s/^$key=$value([[:space:]#]|\$)/$key=gpu-$base\1/")
     done < "$PPD"
-    [[ -e $PPD.$NAME.bak ]] || cp -p "$PPD" "$PPD.$NAME.bak"
-    sed -i -E '/^\[(profiles|battery)\]/,/^\[/ s/^([a-z-]+)=(gpu-)?/\1=gpu-/' "$PPD"
+    for line in "${edits[@]}"; do sed -i -E "$line" "$PPD"; done
+    for d in "$dir"/gpu-*/; do                    # drop our profiles ppd.conf no longer uses
+        d=${d%/}
+        grep -q "($NAME)" "$d/tuned.conf" 2>/dev/null && ! grep -qE "=${d##*/}([[:space:]#]|$)" "$PPD" && rm -rf "$d"
+    done
     set_default_gpu "$(cat "$STATE/mode" 2>/dev/null || echo hybrid)"
-    systemctl try-restart tuned-ppd.service tuned.service
+    restart_tuned
     echo "Done. Change the power profile to switch the GPU. Log out and back in once."
 }
 
 remove() {
     need_root remove
-    [[ -f $PPD ]] && sed -i -E '/^\[(profiles|battery)\]/,/^\[/ s/^([a-z-]+)=gpu-/\1=/' "$PPD"
-    rm -f "$PPD.$NAME.bak"
+    local name base
+    while read -r name; do
+        base=$(wrapped "$name")
+        [[ -n $base ]] && sed -i -E "s/=$name([[:space:]#]|\$)/=$base\1/" "$PPD"
+    done < <(grep -oE '=gpu-[^#[:space:]]+' "$PPD" 2>/dev/null | cut -c2- | sort -u)
     systemctl stop "$UNIT@intel.service" 2>/dev/null
     gpu_present || echo 1 > /sys/bus/pci/rescan
     rm -rf "$(tuned_dir)"/gpu-*/
@@ -321,7 +338,7 @@ remove() {
     # ICD, NVIDIA first, which is what the system does without gpu-power-profiles.
     set_default_gpu nvidia
     rm -f "$STATE/mode" "$STATE/relaunch"
-    systemctl try-restart tuned-ppd.service tuned.service
+    restart_tuned
     echo "Removed. Log out and back in to finish."
 }
 
