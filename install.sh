@@ -45,4 +45,10 @@ sudo make install
 sudo systemctl daemon-reload
 sudo gpu-mode setup
 extension enable
+# The systemd user manager outlives a logout, so a relogin alone would keep the old
+# environment: push the new default-GPU variables into the running session now.
+env_vars=(__EGL_VENDOR_LIBRARY_DIRS=/var/lib/gpu-power-profiles/egl
+          VK_DRIVER_FILES=/var/lib/gpu-power-profiles/vulkan)
+systemctl --user set-environment "${env_vars[@]}" 2>/dev/null || true
+dbus-update-activation-environment --systemd "${env_vars[@]}" 2>/dev/null || true
 say "Done. Log out and back in once; then just change the power profile."
