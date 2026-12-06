@@ -1,0 +1,7 @@
+{
+  "uuid": "gpu-power-profiles@aiviera.github.io",
+  "name": "GPU Power Profiles helper",
+  "description": "Companion of gpu-power-profiles: apps closed to turn the NVIDIA off come back minimized if they were minimized.",
+  "url": "https://github.com/aiViera/gpu-power-profiles",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"]
+}

@@ -1,0 +1,356 @@
+#!/bin/bash
+# gpu-mode — switch the NVIDIA GPU of a hybrid laptop from the power profiles
+# (GNOME / KDE power menu, powerprofilesctl) without rebooting or touching the BIOS.
+#
+#   power-saver  -> intel   : apps use the integrated GPU; the NVIDIA is removed from
+#                             the PCI bus so the firmware can cut its power rail.
+#   balanced     -> hybrid  : integrated GPU by default, NVIDIA available on demand.
+#   performance  -> nvidia  : the NVIDIA is the default GPU for new apps.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -uo pipefail
+
+readonly NAME=gpu-power-profiles
+readonly CONF=/etc/$NAME.conf
+readonly STATE=/var/lib/$NAME          # egl/ vulkan/ links, mode, cached device paths
+readonly UNIT=$NAME                    # $UNIT@<mode>.service does the switching
+readonly NV_VENDOR=0x10de
+
+# ---------------------------------------------------------------- configuration
+RESTART_APPS=yes
+NEVER_RESTART='steam|lutris|wine|proton|heroic|bottles|gamescope|\.exe$'
+# shellcheck source=data/gpu-power-profiles.conf
+[[ -r $CONF ]] && . "$CONF"
+
+# ---------------------------------------------------------------- helpers
+log()  { logger -t gpu-mode -- "$*"; [[ -t 2 ]] && echo "$*" >&2; return 0; }
+die()  { echo "gpu-mode: $*" >&2; exit 1; }
+need_root() { [[ $EUID -eq 0 ]] || die "this needs root (try: sudo gpu-mode $*)"; }
+
+# Graphical session users (uid) that have a session bus.
+session_uids() {
+    local bus
+    for bus in /run/user/*/bus; do [[ -S $bus ]] && basename "$(dirname "$bus")"; done
+}
+
+# as_user UID CMD... : run CMD inside that user's session (bus, systemd --user).
+as_user() {
+    local uid=$1; shift
+    runuser -u "$(id -nu "$uid")" -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"
+}
+
+notify() {
+    local uid
+    for uid in $(session_uids); do
+        as_user "$uid" notify-send -a "GPU mode" -i video-display "$1" "${2:-}" &>/dev/null
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------- the NVIDIA device
+# The GPU disappears from sysfs while it is off, so root caches its address and the
+# address of the PCIe port above it.
+gpu_addr() {
+    local d
+    if [[ -s $STATE/gpu ]]; then cat "$STATE/gpu"; return; fi
+    for d in /sys/bus/pci/devices/*; do
+        [[ $(<"$d/vendor") == "$NV_VENDOR" && $(<"$d/class") == 0x03* ]] || continue
+        if [[ $EUID -eq 0 ]]; then
+            mkdir -p "$STATE"
+            basename "$d" > "$STATE/gpu"
+            basename "$(dirname "$(readlink -f "$d")")" > "$STATE/bridge"
+        fi
+        basename "$d"
+        return
+    done
+    return 1
+}
+
+gpu_bridge() {
+    if [[ -s $STATE/bridge ]]; then cat "$STATE/bridge"
+    else basename "$(dirname "$(readlink -f "/sys/bus/pci/devices/$(gpu_addr)")")"; fi
+}
+
+gpu_present() { local g; g=$(gpu_addr) && [[ -e /sys/bus/pci/devices/$g ]]; }
+
+# Every PCI function of the card (GPU, HDMI audio, USB-C controller...).
+gpu_functions() { local g; g=$(gpu_addr); ls -d "/sys/bus/pci/devices/${g%.*}".* 2>/dev/null; }
+
+# ACPI power resource that feeds the card (only some laptops expose it).
+power_rail() {
+    local bridge res
+    bridge=/sys/bus/pci/devices/$(gpu_bridge)
+    for res in "$bridge"/firmware_node/power_resources_D0/*; do
+        [[ -e $res ]] && cat "/sys/bus/acpi/devices/${res##*/}/resource_in_use" && return
+    done
+    return 1
+}
+
+# PIDs with the card open (device nodes of the driver and of its DRM card).
+holders() {
+    local g nodes=() n
+    g=/sys/bus/pci/devices/$(gpu_addr)
+    for n in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-modeset /dev/nvidia-uvm*; do
+        [[ -e $n ]] && nodes+=("$n")
+    done
+    for n in "$g"/drm/card* "$g"/drm/renderD*; do
+        [[ -e $n ]] && nodes+=("/dev/dri/${n##*/}")
+    done
+    ((${#nodes[@]})) || return 0
+    fuser "${nodes[@]}" 2>/dev/null | tr -s ' \t' '\n' | grep -E '^[0-9]+$' | sort -un
+}
+
+# ---------------------------------------------------------------- default GPU for new apps
+# Users get __EGL_VENDOR_LIBRARY_DIRS / VK_DRIVER_FILES pointing at $STATE/{egl,vulkan}
+# (see environment.d). Each mode fills those folders with links to the ICDs it allows.
+icds() { # icds egl|vulkan nvidia|other
+    local dirs f
+    if [[ $1 == egl ]]; then dirs=(/usr/share/glvnd/egl_vendor.d /etc/glvnd/egl_vendor.d)
+    else dirs=(/usr/share/vulkan/icd.d /etc/vulkan/icd.d); fi
+    for f in "${dirs[0]}"/*.json "${dirs[1]}"/*.json; do
+        [[ -e $f ]] || continue
+        if [[ ${f##*/} == *nvidia* ]]; then [[ $2 == nvidia ]] && echo "$f"
+        else [[ $2 == other ]] && echo "$f"; fi
+    done
+}
+
+# link_icds KIND DIR GROUP... : link the ICDs of each group, first group first.
+link_icds() {
+    local kind=$1 dir=$2 i=0 group f; shift 2
+    mkdir "$dir"
+    for group in "$@"; do
+        while read -r f; do
+            [[ -n $f ]] && ln -s "$f" "$dir/$i-${f##*/}"   # loaders sort by file name
+        done < <(icds "$kind" "$group")
+        i=$((i + 1))
+    done
+}
+
+# set_default_gpu MODE : swap the link folders atomically.
+#   intel   OpenGL/EGL: integrated     Vulkan: integrated
+#   hybrid  OpenGL/EGL: integrated     Vulkan: both (apps that want a dGPU pick it)
+#   nvidia  OpenGL/EGL: NVIDIA first   Vulkan: NVIDIA first
+set_default_gpu() {
+    local mode=$1 tmp kind
+    tmp=$(mktemp -d "$STATE/.new.XXXXXX")
+    case $mode in
+        intel)  link_icds egl "$tmp/egl" other;        link_icds vulkan "$tmp/vulkan" other ;;
+        hybrid) link_icds egl "$tmp/egl" other;        link_icds vulkan "$tmp/vulkan" other nvidia ;;
+        nvidia) link_icds egl "$tmp/egl" nvidia other; link_icds vulkan "$tmp/vulkan" nvidia other ;;
+    esac
+    for kind in egl vulkan; do
+        rm -rf "$STATE/$kind.old"
+        [[ -e $STATE/$kind ]] && mv "$STATE/$kind" "$STATE/$kind.old"
+        mv "$tmp/$kind" "$STATE/$kind"
+        rm -rf "$STATE/$kind.old"
+    done
+    rmdir "$tmp"
+    echo "$mode" > "$STATE/mode"
+}
+
+# ---------------------------------------------------------------- restarting apps
+# app_of PID : prints "flatpak|desktop APP-ID SCOPE" for apps started from the desktop.
+app_of() {
+    local cg scope
+    cg=$(cut -d: -f3- "/proc/$1/cgroup" 2>/dev/null) || return 1
+    scope=${cg##*/}
+    if [[ $scope =~ ^app-flatpak-(.+)-[0-9]+\.scope$ ]]; then
+        echo "flatpak ${BASH_REMATCH[1]} $scope"
+    elif [[ $scope =~ ^app-(gnome-|kde-)?(.+)-[0-9a-f]+\.scope$ ]]; then
+        printf 'desktop %b %s\n' "${BASH_REMATCH[2]}" "$scope"   # %b: \x2d -> -
+    else
+        return 1
+    fi
+}
+
+# extension UID METHOD ARGS... : call the GNOME Shell extension in that user's session.
+#   GetStates          -> {"app-id": true} when all the app's windows are minimized
+#   MinimizeOnStart ID SECONDS -> minimize the app's next window
+extension() {
+    local uid=$1 method=$2; shift 2
+    as_user "$uid" gdbus call --session --dest local.GpuPowerProfiles \
+        --object-path /local/GpuPowerProfiles --method "local.GpuPowerProfiles.$method" "$@" 2>/dev/null
+}
+
+# was_minimized STATES ID : minimized, or no window at all (hidden in the tray).
+# Without the extension (empty STATES) apps come back as normal windows.
+was_minimized() {
+    [[ -n $1 ]] || return 1
+    grep -qiF "\"$2\":true" <<<"$1" && return 0
+    ! grep -qiF "\"$2\":" <<<"$1"
+}
+
+# release_gpu : close the apps holding the GPU that are safe to restart (they are
+# written to $STATE/relaunch); print the names of the ones the user must close.
+release_gpu() {
+    local pid uid comm app kind id scope min busy=() states=()
+    for pid in $(holders); do
+        uid=$(stat -c %u "/proc/$pid" 2>/dev/null) || continue
+        comm=$(cat "/proc/$pid/comm" 2>/dev/null)
+        if [[ $comm == mutter-x11-fram ]]; then     # GNOME helper, restarts by itself
+            kill "$pid" 2>/dev/null; continue
+        fi
+        if [[ $RESTART_APPS != yes ]] || ((uid < 1000)) || ! app=$(app_of "$pid") \
+           || grep -qiE "$NEVER_RESTART" <<<"$comm $app"; then
+            busy+=("$comm"); continue
+        fi
+        read -r kind id scope <<<"$app"
+        awk -v k="$uid $kind $id" '$1" "$2" "$3 == k {f=1} END {exit !f}' \
+            "$STATE/relaunch" 2>/dev/null && continue
+        [[ -v "states[uid]" ]] || states[uid]=$(extension "$uid" GetStates)
+        min=0; was_minimized "${states[uid]}" "$id" && min=1
+        echo "$uid $kind $id $min" >> "$STATE/relaunch"
+        log "restarting $id to release the NVIDIA"
+        if [[ $kind == flatpak ]]; then as_user "$uid" flatpak kill "$id" &>/dev/null
+        else as_user "$uid" systemctl --user stop "$scope" &>/dev/null; fi
+    done
+    ((${#busy[@]})) && printf '%s\n' "${busy[@]}" | sort -u | paste -sd, | sed 's/,/, /g'
+    return 0
+}
+
+# Start again the apps closed by release_gpu (minimized if they were).
+relaunch_apps() {
+    local uid kind id min cmd started=()
+    [[ -s $STATE/relaunch ]] || return 0
+    while read -r uid kind id min; do
+        [[ $min == 1 ]] && extension "$uid" MinimizeOnStart "$id" 60 >/dev/null
+        if [[ $kind == flatpak ]]; then cmd=(flatpak run "$id"); else cmd=(gtk-launch "$id"); fi
+        as_user "$uid" systemd-run --user --collect --quiet -p KillMode=process "${cmd[@]}" &>/dev/null
+        log "relaunched $id"
+        started+=("$id")
+    done < "$STATE/relaunch"
+    : > "$STATE/relaunch"
+    echo "${started[*]}"
+}
+
+# ---------------------------------------------------------------- modes
+gpu_on() {
+    systemctl stop "$UNIT@intel.service" 2>/dev/null    # cancel a pending power-off
+    if ! gpu_present; then
+        echo 1 > /sys/bus/pci/rescan
+        sleep 2
+        log "NVIDIA on"
+    fi
+    systemctl start nvidia-powerd.service 2>/dev/null
+    return 0
+}
+
+# Runs as $UNIT@intel.service: waits until nothing uses the card, then removes it
+# from the bus. Removing it lets the PCIe port sleep and the firmware cut its power.
+gpu_off() {
+    local busy told="" f
+    systemctl stop nvidia-powerd.service 2>/dev/null
+    while gpu_present; do
+        if [[ -z $(holders) ]]; then
+            for f in $(gpu_functions | sort -r); do echo 1 > "$f/remove"; done
+            sleep 1
+            log "NVIDIA off (power rail in use: $(power_rail || echo unknown))"
+            return 0
+        fi
+        busy=$(release_gpu)
+        if [[ -n $busy && $busy != "$told" ]]; then
+            log "waiting for: $busy"
+            notify "NVIDIA still in use" "It will turn off when you close: $busy"
+            told=$busy
+        fi
+        sleep 5
+    done
+}
+
+apply() {
+    local mode=$1 was_on apps
+    mkdir -p "$STATE"
+    gpu_present && was_on=1 || was_on=0
+    case $mode in
+        intel)         set_default_gpu intel; gpu_off ;;
+        hybrid|nvidia) gpu_on; set_default_gpu "$mode" ;;
+        *) die "unknown mode: $mode" ;;
+    esac
+    apps=$(relaunch_apps)
+    if [[ $mode == intel && $was_on == 1 ]]; then
+        notify "NVIDIA off" "Power saver: integrated GPU only${apps:+. Reopened: $apps}"
+    elif [[ $mode != intel && $was_on == 0 ]]; then
+        notify "NVIDIA on" "${apps:+Reopened: $apps}"
+    fi
+}
+
+# ---------------------------------------------------------------- tuned-ppd integration
+# setup: for every profile tuned-ppd maps (power-saver=powersave, ...), create a
+# "gpu-<profile>" tuned profile that includes the original and switches the GPU,
+# then point ppd.conf at it. remove: the reverse. Both are idempotent.
+readonly PPD=/etc/tuned/ppd.conf
+tuned_dir() { if [[ -d /etc/tuned/profiles ]]; then echo /etc/tuned/profiles; else echo /etc/tuned; fi; }
+
+mode_for() { case $1 in power-saver) echo intel ;; performance) echo nvidia ;; *) echo hybrid ;; esac; }
+
+setup() {
+    need_root setup
+    [[ -f $PPD ]] || die "$PPD not found: install tuned-ppd (sudo dnf install tuned-ppd)"
+    gpu_addr >/dev/null || die "no NVIDIA GPU found"
+    local dir section key base
+    dir=$(tuned_dir)
+    while IFS= read -r line; do
+        [[ $line =~ ^\[(.+)\]$ ]] && section=${BASH_REMATCH[1]}
+        [[ $section =~ ^(profiles|battery)$ && $line =~ ^([a-z-]+)=([^#[:space:]]+) ]] || continue
+        key=${BASH_REMATCH[1]} base=${BASH_REMATCH[2]#gpu-}
+        mkdir -p "$dir/gpu-$base"
+        # shellcheck disable=SC2016  # ${i:PROFILE_DIR} and $1 are for tuned, not bash
+        printf '[main]\nsummary=%s + %s GPU mode (%s)\ninclude=%s\n\n[script]\nscript=${i:PROFILE_DIR}/gpu.sh\n' \
+            "$base" "$(mode_for "$key")" "$NAME" "$base" > "$dir/gpu-$base/tuned.conf"
+        # shellcheck disable=SC2016
+        printf '#!/bin/sh\n[ "$1" = start ] && systemctl --no-block start %s@%s.service\nexit 0\n' \
+            "$UNIT" "$(mode_for "$key")" > "$dir/gpu-$base/gpu.sh"
+        chmod 755 "$dir/gpu-$base/gpu.sh"
+    done < "$PPD"
+    [[ -e $PPD.$NAME.bak ]] || cp -p "$PPD" "$PPD.$NAME.bak"
+    sed -i -E '/^\[(profiles|battery)\]/,/^\[/ s/^([a-z-]+)=(gpu-)?/\1=gpu-/' "$PPD"
+    set_default_gpu "$(cat "$STATE/mode" 2>/dev/null || echo hybrid)"
+    systemctl try-restart tuned-ppd.service tuned.service
+    echo "Done. Change the power profile to switch the GPU. Log out and back in once."
+}
+
+remove() {
+    need_root remove
+    [[ -f $PPD ]] && sed -i -E '/^\[(profiles|battery)\]/,/^\[/ s/^([a-z-]+)=gpu-/\1=/' "$PPD"
+    rm -f "$PPD.$NAME.bak"
+    systemctl stop "$UNIT@intel.service" 2>/dev/null
+    gpu_present || echo 1 > /sys/bus/pci/rescan
+    rm -rf "$(tuned_dir)"/gpu-*/
+    # Sessions still read the link folders until the next login: leave them with every
+    # ICD, NVIDIA first, which is what the system does without gpu-power-profiles.
+    set_default_gpu nvidia
+    rm -f "$STATE/mode" "$STATE/relaunch"
+    systemctl try-restart tuned-ppd.service tuned.service
+    echo "Removed. Log out and back in to finish."
+}
+
+status() {
+    local rail
+    gpu_addr >/dev/null || die "no NVIDIA GPU found"
+    echo "mode:     $(cat "$STATE/mode" 2>/dev/null || echo 'not set up (run: sudo gpu-mode setup)')"
+    if gpu_present; then echo "NVIDIA:   on ($(gpu_addr))"; else echo "NVIDIA:   off (removed from the PCI bus)"; fi
+    rail=$(power_rail) && echo "power:    $([[ $rail == 0 ]] && echo 'cut (0 W)' || echo on)"
+    if gpu_present; then
+        echo "used by:  $(for p in $(holders); do cat "/proc/$p/comm"; done 2>/dev/null | sort -u | paste -sd' ')"
+    fi
+}
+
+usage() {
+    cat <<EOF
+usage: gpu-mode status          show the current state
+       sudo gpu-mode setup      hook into the power profiles (run once)
+       sudo gpu-mode remove     undo setup
+The mode follows the power profile:  power-saver = intel,  balanced = hybrid,
+performance = nvidia. Run one app on the NVIDIA with: gpu-run <app>
+EOF
+}
+
+case ${1:-status} in
+    status) status ;;
+    setup)  setup ;;
+    remove) remove ;;
+    apply)  need_root apply; apply "${2:-}" ;;
+    -h|--help|help) usage ;;
+    *) usage; exit 1 ;;
+esac

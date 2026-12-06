@@ -1,0 +1,29 @@
+#!/bin/sh
+# gpu-run — run a program on the NVIDIA GPU.
+#   gpu-run APP...         always (needs the balanced or performance profile)
+#   gpu-run --auto APP...  only in the performance profile; otherwise run it unchanged.
+#                          Handy as a launcher prefix (Steam: gpu-run --auto %command%).
+# SPDX-License-Identifier: GPL-3.0-or-later
+state=/var/lib/gpu-power-profiles
+
+if [ "${1:-}" = --auto ]; then
+    shift
+    [ "$(cat "$state/mode" 2>/dev/null)" = nvidia ] || exec "$@"
+fi
+[ $# -gt 0 ] || { echo "usage: gpu-run [--auto] APP [ARGS...]" >&2; exit 2; }
+
+if [ "$(cat "$state/mode" 2>/dev/null)" = intel ]; then
+    echo "gpu-run: the NVIDIA is off (power saver profile); running on the integrated GPU" >&2
+    exec "$@"
+fi
+
+nv_icds=""
+for f in /usr/share/vulkan/icd.d/nvidia_icd*.json; do
+    [ -e "$f" ] && nv_icds="${nv_icds:+$nv_icds:}$f"
+done
+export __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia \
+       __VK_LAYER_NV_optimus=NVIDIA_only \
+       __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json \
+       VK_DRIVER_FILES="$nv_icds" VK_ICD_FILENAMES="$nv_icds"
+unset __EGL_VENDOR_LIBRARY_DIRS
+exec "$@"

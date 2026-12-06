@@ -1,0 +1,7 @@
+[Unit]
+Description=Switch the NVIDIA GPU to %i mode
+Documentation=https://github.com/aiViera/gpu-power-profiles
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/gpu-mode apply %i
