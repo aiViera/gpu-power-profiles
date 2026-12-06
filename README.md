@@ -23,7 +23,10 @@ you quit them.
 
 - Fedora 41 or newer (or any distro with **tuned-ppd**, systemd and the proprietary NVIDIA driver)
 - A laptop with an integrated GPU + NVIDIA GPU
-- GNOME for the "reopen minimized" feature (optional; everything else works on any desktop)
+- Desktop: **GNOME** is tested. **KDE Plasma** and other desktops should work (the
+  power menu uses the same tuned-ppd service) but are not tested yet, and restarted
+  apps come back as normal windows instead of minimized. A KWin script for KDE is
+  planned for 1.1 — reports from KDE users are very welcome.
 
 ## Install
 
