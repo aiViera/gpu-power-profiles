@@ -30,6 +30,18 @@ you quit them.
 
 ## Install
 
+### Fedora (COPR)
+
+```sh
+sudo dnf copr enable stttivienyx/gpu-power-profiles
+sudo dnf install gpu-power-profiles
+```
+
+Reboot once, then just change the power profile. Uninstall with
+`sudo dnf remove gpu-power-profiles`.
+
+### From source
+
 ```sh
 git clone https://github.com/aiViera/gpu-power-profiles
 cd gpu-power-profiles
