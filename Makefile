@@ -4,7 +4,7 @@
 PREFIX  ?= /usr
 DESTDIR ?=
 UUID    := gpu-power-profiles@aiviera.github.io
-VERSION := 1.0.0
+VERSION := 1.0.1
 
 BIN  := $(DESTDIR)$(PREFIX)/bin
 LIB  := $(DESTDIR)$(PREFIX)/lib

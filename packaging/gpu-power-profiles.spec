@@ -1,5 +1,5 @@
 Name:           gpu-power-profiles
-Version:        1.0.0
+Version:        1.0.1
 Release:        1%{?dist}
 Summary:        Switch the NVIDIA GPU of hybrid laptops from the power profiles
 License:        GPL-3.0-or-later
@@ -50,5 +50,11 @@ No reboot and no BIOS changes needed.
 %ghost %dir %{_sharedstatedir}/gpu-power-profiles
 
 %changelog
+* Mon Dec 28 2026 aiViera - 1.0.1-1
+- Unload nouveau before turning the NVIDIA back on if its driver is available
+- Do not close any app while something that cannot be restarted holds the GPU
+- Reopen apps started from custom keyboard shortcuts
+- Say that a restart is needed when the desktop itself holds the GPU
+
 * Sat Dec 05 2026 aiViera - 1.0.0-1
 - First release

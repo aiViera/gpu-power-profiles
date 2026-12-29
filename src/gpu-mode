@@ -156,13 +156,23 @@ set_default_gpu() {
 # ---------------------------------------------------------------- restarting apps
 # In power saver the apps that hold the NVIDIA are closed, and reopened once it is off.
 
-# has_desktop UID ID : the app has a .desktop file (so gtk-launch can reopen it).
-has_desktop() {
-    local home d
+# desktop_id UID NAME : print the .desktop id that gtk-launch needs to reopen the app.
+# NAME is usually that id already, but apps started from a custom keyboard shortcut are
+# named after their command (ptyxis -> org.gnome.Ptyxis): find the file that runs it.
+desktop_id() {
+    local home d f cmd dirs=()
     home=$(getent passwd "$1" | cut -d: -f6)
     for d in /usr/share /usr/local/share /var/lib/flatpak/exports/share \
              "$home/.local/share" "$home/.local/share/flatpak/exports/share"; do
-        [[ -e $d/applications/$2.desktop ]] && return 0
+        [[ -e $d/applications/$2.desktop ]] && echo "$2" && return 0
+        dirs+=("$d/applications")
+    done
+    for d in "${dirs[@]}"; do
+        for f in "$d"/*.desktop; do
+            [[ -r $f ]] || continue
+            cmd=$(grep -m1 '^Exec=' "$f"); cmd=${cmd#Exec=}; cmd=${cmd%% *}; cmd=${cmd//\"/}
+            [[ ${cmd##*/} == "$2" ]] && basename "$f" .desktop && return 0
+        done
     done
     return 1
 }
@@ -176,16 +186,18 @@ has_desktop() {
 #   ondemand UNIT UNIT a D-Bus activated helper          (stop; D-Bus restarts it)
 # Unit names follow https://systemd.io/DESKTOP_ENVIRONMENTS (GNOME, KDE and ours).
 app_of() {
-    local uid=$1 cg unit
+    local uid=$1 cg unit id
     cg=$(cut -d: -f3- "/proc/$2/cgroup" 2>/dev/null) || return 1
     [[ $cg == */user@"$uid".service/app.slice/* ]] || return 1
     unit=${cg##*/}
     if [[ $unit =~ ^app-flatpak-(.+)-[0-9]+\.scope$ ]]; then
         echo "flatpak ${BASH_REMATCH[1]} $unit"
     elif [[ $unit =~ ^app-(gnome-|kde-|gpumode-)?(.+)(-[0-9a-f]+\.scope|@[0-9a-f]+\.service)$ ]]; then
-        printf 'desktop %b %s\n' "${BASH_REMATCH[2]}" "$unit"   # %b: \x2d -> -
+        printf -v id %b "${BASH_REMATCH[2]}"                    # %b: \x2d -> -
+        id=$(desktop_id "$uid" "$id") || return 1  # could not be reopened: the user closes it
+        echo "desktop $id $unit"
     elif [[ $unit =~ ^dbus-:[0-9.]+-(.+)@[0-9]+\.service$ ]]; then
-        if has_desktop "$uid" "${BASH_REMATCH[1]}"; then echo "desktop ${BASH_REMATCH[1]} $unit"
+        if desktop_id "$uid" "${BASH_REMATCH[1]}" >/dev/null; then echo "desktop ${BASH_REMATCH[1]} $unit"
         else echo "ondemand $unit $unit"; fi
     elif [[ $unit == *.service && ! -e /run/user/$uid/systemd/transient/$unit ]]; then
         echo "service $unit $unit"
@@ -212,9 +224,10 @@ was_minimized() {
 }
 
 # release_gpu : close the apps holding the GPU that are safe to restart (they are
-# written to $STATE/relaunch); print the names of the ones the user must close.
+# written to $STATE/relaunch); print the names of the ones the user must close. While
+# there are any of those nothing is closed: the GPU could not be turned off anyway.
 release_gpu() {
-    local pid uid comm app kind id unit min busy=() states=()
+    local pid uid comm app kind id unit min busy=() close=() states=()
     for pid in $(holders); do
         uid=$(stat -c %u "/proc/$pid" 2>/dev/null) || continue
         comm=$(cat "/proc/$pid/comm" 2>/dev/null)
@@ -225,7 +238,14 @@ release_gpu() {
            || grep -qiE "$NEVER_RESTART" <<<"$comm $app"; then
             busy+=("$comm"); continue
         fi
-        read -r kind id unit <<<"$app"
+        close+=("$uid $app")
+    done
+    if ((${#busy[@]})); then
+        printf '%s\n' "${busy[@]}" | sort -u | paste -sd, | sed 's/,/, /g'
+        return 0
+    fi
+    ((${#close[@]})) || return 0
+    while read -r uid kind id unit; do
         # Remember it once (with its minimized state); close it every time, since
         # closing can take a while and D-Bus may start a service again.
         if [[ $kind != ondemand ]] && ! awk -v k="$uid $kind $id" '$1" "$2" "$3 == k {f=1} END {exit !f}' \
@@ -240,9 +260,8 @@ release_gpu() {
         fi
         [[ $kind == ondemand ]] && log "stopping $id to release the NVIDIA (D-Bus restarts it when needed)"
         if [[ $kind == flatpak ]]; then as_user "$uid" flatpak kill "$id" &>/dev/null
-        else as_user "$uid" systemctl --user stop "$unit" &>/dev/null; fi
-    done
-    ((${#busy[@]})) && printf '%s\n' "${busy[@]}" | sort -u | paste -sd, | sed 's/,/, /g'
+        else as_user "$uid" systemctl --user stop "$unit" &>/dev/null; fi </dev/null
+    done < <(printf '%s\n' "${close[@]}" | sort -u)
     return 0
 }
 
@@ -278,6 +297,13 @@ gpu_on() {
     local s
     systemctl stop "$UNIT@intel.service" 2>/dev/null    # cancel a pending power-off
     if ! gpu_present; then
+        # If the system started (or built the driver) with the card off, RPM Fusion's
+        # nvidia-fallback.service has loaded nouveau, which would take the card and keep
+        # the desktop on it. Unload it when the NVIDIA driver exists for this kernel.
+        if [[ -d /sys/module/nouveau ]] && modinfo nvidia &>/dev/null; then
+            if modprobe -r nouveau; then log "nouveau unloaded, the NVIDIA driver will be used"
+            else log "could not unload nouveau: it will take the NVIDIA"; fi
+        fi
         echo 1 > /sys/bus/pci/rescan
         sleep 2
         log "NVIDIA on"
@@ -303,7 +329,11 @@ gpu_off() {
         busy=$(release_gpu)
         if [[ -n $busy && $busy != "$told" ]]; then
             log "waiting for: $busy"
-            notify "NVIDIA still in use" "It will turn off when you close: $busy"
+            if [[ $busy =~ gnome-shell|kwin_wayland|Xorg ]]; then
+                notify "NVIDIA still in use" "The desktop itself is using it: restart the computer to turn it off"
+            else
+                notify "NVIDIA still in use" "It will turn off when you close: $busy"
+            fi
             told=$busy
         fi
         sleep 5
