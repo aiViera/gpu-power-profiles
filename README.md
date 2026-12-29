@@ -73,6 +73,28 @@ power:    cut (0 W)
 Options live in `/etc/gpu-power-profiles.conf` (disable app restarts, change the list
 of apps that are never closed).
 
+## Updating the system
+
+**Before a system update that brings a new kernel or NVIDIA driver, switch to
+*Balanced* or *Performance*, and stay there until you have rebooted and the driver is
+loaded.** Do not update and reboot in *Power saver*.
+
+1. Pick *Balanced* and check that `gpu-mode status` shows the NVIDIA on.
+2. Update and reboot. The first boot can take a few minutes while akmods builds the driver.
+3. Check that `lspci -nnk -d 10de:` says `Kernel driver in use: nvidia`. Now you can go
+   back to *Power saver*.
+
+Why: on Fedora with the RPM Fusion driver (`akmod-nvidia`), the module for a new kernel
+may be built during the first boot. The build itself does not need the card, but in
+*Power saver* the card is removed from the bus meanwhile, so the `nvidia` module is not
+loaded when the build ends and RPM Fusion's `nvidia-fallback.service` loads `nouveau`
+instead. When you later leave *Power saver*, `nouveau` takes the card, the desktop
+(`gnome-shell`) opens it, and it can no longer be turned off: `journalctl -t gpu-mode`
+shows `waiting for: gnome-shell`.
+
+If it already happened, reboot once more: the driver is built by then and `nvidia`
+loads normally. Seen on Fedora 45 when updating to kernel 7.3.11.
+
 ## How it works
 
 - **Profiles.** `gpu-mode setup` creates one tuned profile per entry of
